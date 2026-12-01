@@ -1,0 +1,161 @@
+buildscript {
+    repositories {
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'org.eclipse.angus:angus-mail:2.0.5'
+    }
+}
+
+plugins {
+    id 'java'
+    id 'com.github.spacialcircumstances.gradle-cucumber-reporting' version '0.1.25'
+    id 'jacoco'
+    id 'org.sonarqube' version '7.6.0.18749'
+    id 'org.owasp.dependencycheck' version '13.0.0'
+    id 'maven-publish'
+}
+
+group = 'com.example'
+version = '1.3'
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    testImplementation 'io.cucumber:cucumber-java:7.18.0'
+    testImplementation 'io.cucumber:cucumber-junit-platform-engine:7.18.0'
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.14.0'
+    testImplementation 'org.junit.platform:junit-platform-suite:1.14.0'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.14.0'
+}
+
+// compile with JDK 25, but produce a jar that runs on Java 17 or newer
+tasks.withType(JavaCompile).configureEach {
+    options.release = 17
+    options.encoding = 'UTF-8'
+}
+
+test {
+    useJUnitPlatform()
+    systemProperty 'cucumber.junit-platform.naming-strategy', 'long'
+}
+
+cucumberReports {
+    outputDir = file('build/reports/cucumber')
+    buildId = '0'
+    reports = files('build/cucumber-report.json')
+}
+
+jacoco {
+    toolVersion = '0.8.15'
+}
+
+test {
+    // ...what you already have...
+    finalizedBy jacocoTestReport          // the report runs right after the tests
+}
+
+jacocoTestReport {
+    dependsOn test
+    reports {
+        xml.required = true               // read by SonarQube in step 1.5
+        html.required = true
+    }
+}
+
+jacocoTestCoverageVerification {
+    dependsOn test
+    violationRules {
+        rule {
+            limit {
+                counter = 'INSTRUCTION'
+
+                value = 'COVEREDRATIO'
+                minimum = jacocoMinimum as BigDecimal
+            }
+        }
+    }
+}
+check.dependsOn jacocoTestCoverageVerification
+
+sonar {
+    properties {
+        property 'sonar.host.url', 'http://localhost:9000'
+        property 'sonar.projectKey', 'matrix-api'
+    }
+}
+
+tasks.named('sonar') {
+    dependsOn test, jacocoTestReport
+}
+dependencyCheck {
+    nvd.apiKey = System.getenv('NVD_API_KEY')
+    //failBuildOnCVSS = 7
+    skipTestGroups = false
+    analyzers.ossIndex.enabled = false
+}
+check.dependsOn dependencyCheckAnalyze
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            from components.java
+        }
+    }
+    repositories {
+        maven {
+            name = 'GitHubPackages'
+            url = uri("https://maven.pkg.github.com/${githubOwner}/${githubRepo}")
+            credentials {
+                username = System.getenv('GITHUB_USERNAME')
+                password = System.getenv('GITHUB_TOKEN')
+            }
+        }
+    }
+}
+
+def mailTo = notifyTo.toString()
+def mailSubject = "[matrix-api] version ${project.version} deployed".toString()
+def mailBody = ("${project.group}:${project.name}:${project.version} has been published to GitHub Packages: " +
+        "https://github.com/${githubOwner}/${githubRepo}/packages").toString()
+
+tasks.register('sendDeploymentEmail') {
+    group = 'publishing'
+    description = 'E-mails the team once the library has been published.'
+    doLast {
+        def user = System.getenv('MAIL_USER')
+        def password = System.getenv('MAIL_PASSWORD')
+        if (!user || !password) {
+            throw new GradleException('Set the MAIL_USER and MAIL_PASSWORD environment variables first.')
+        }
+        def props = new Properties()
+        props.put('mail.smtp.host', 'smtp.gmail.com')
+        props.put('mail.smtp.port', '587')
+        props.put('mail.smtp.auth', 'true')
+        props.put('mail.smtp.starttls.enable', 'true')
+
+        def session = jakarta.mail.Session.getInstance(props)
+        def message = new jakarta.mail.internet.MimeMessage(session)
+        message.setFrom(new jakarta.mail.internet.InternetAddress(user))
+        message.setRecipients(jakarta.mail.Message.RecipientType.TO, jakarta.mail.internet.InternetAddress.parse(mailTo))
+        message.setSubject(mailSubject)
+        message.setText(mailBody)
+        jakarta.mail.Transport.send(message, user, password)
+        logger.lifecycle("Deployment e-mail sent to ${mailTo}")
+    }
+}
+
+tasks.named('publish') {
+    finalizedBy 'sendDeploymentEmail'
+}
+
+tasks.register('pipeline') {
+    group = 'lab'
+    description = 'Runs every step of the lab: tests, reports, checks, Sonar, Javadoc, publish and e-mail.'
+    dependsOn 'build', 'javadoc', 'sonar', 'publish'
+}
+tasks.withType(PublishToMavenRepository).configureEach {
+    mustRunAfter 'check', 'sonar', 'javadoc'
+}
